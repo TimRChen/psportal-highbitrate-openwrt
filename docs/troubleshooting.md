@@ -88,6 +88,12 @@ narrowing the link from 80 MHz to 40 MHz (fewer MHz exposed to the neighbour, at
 the cost of PHY rate: 433 → 200 Mbit/s on a 1-stream Portal — still ample for a
 65 Mbit/s stream).
 
+**If a client cannot see the channels you would move to** (for example a PS5 that
+only scans 36–64), move the *other* router instead of this one: put the loud
+neighbour on 149–161 and keep this AP on 36–48. Measured on a real deployment:
+`Rx with CRC` went from 2423 per 10 s to **1 per 10 s** after moving the
+neighbouring router from ch64 to ch149, without touching the client.
+
 ## Portal shows a "network warning" icon although streaming works
 
 A small warning icon in the Portal's top-right corner can appear while the stream
