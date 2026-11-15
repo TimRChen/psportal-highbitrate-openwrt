@@ -51,6 +51,43 @@ portal-bitrate repair      # corrective ARP + guard table removal
 ARP entries also expire by themselves (tens of seconds). A leftover guard table
 only blocks the `Portal → PS5` direction and never affects `PS5 → Portal` video.
 
+## The device cannot see the Wi-Fi network at all (5 GHz channel support)
+
+Some PlayStation hardware only scans **UNII-1/2A (channels 36–64)**. If the router
+advertises 5 GHz on **UNII-3 (149–161)**, those devices show no SSID at all, sit
+without an IP, and the console appears "connected but no internet" in its network
+settings. Move the AP back to a 36–64 channel before debugging anything else:
+
+```sh
+iwinfo rax0 info | grep Channel      # what the AP uses now
+uci set wireless.<5g-iface>.channel='36'
+uci commit wireless && wifi reload
+```
+
+Changing the channel drops every client, including the Portal; reconnect it.
+
+## Strong neighbouring AP on an adjacent channel
+
+A quiet-looking channel can still be destroyed by a loud neighbour. Measure the
+retransmission counters while the network should be idle:
+
+```sh
+iwpriv rax0 stat | grep -E "Tx fail|Rx with CRC"
+# sample twice, 10 s apart:
+c1=$(iwpriv rax0 stat | awk -F'= ' '/Rx with CRC/{print $2}' | cut -d, -f1); sleep 10
+c2=$(iwpriv rax0 stat | awk -F'= ' '/Rx with CRC/{print $2}' | cut -d, -f1); echo $((c2-c1))
+```
+
+- under ~100 per 10 s: fine
+- several hundred: noticeable jitter
+- thousands: the airtime is being flushed
+
+Find the offender with `iwinfo rax0 scan` (look at `Signal` next to `Channel`).
+Fix by moving the router's channel ≥500 MHz away from the strong neighbour, or by
+narrowing the link from 80 MHz to 40 MHz (fewer MHz exposed to the neighbour, at
+the cost of PHY rate: 433 → 200 Mbit/s on a 1-stream Portal — still ample for a
+65 Mbit/s stream).
+
 ## Portal shows a "network warning" icon although streaming works
 
 A small warning icon in the Portal's top-right corner can appear while the stream
