@@ -1,0 +1,56 @@
+#!/bin/sh
+# Portal downlink watchdog for the OpenWrt port.
+#
+# Some client firmware (observed on PS Portal after a system update) leaves the
+# AP rate-control wedged at MCS0 for one station: the uplink keeps working at
+# MCS9 while the downlink collapses to ~15 Mbit/s and the stream falls to 720p
+# or 360p. Re-initialising the 5 GHz radio clears it.
+#
+# This watchdog polls the station's downlink rate and reloads the radio when it
+# stays below a threshold for a while. Rate-limited, logged, and safe to run
+# permanently.
+
+CFG=${CFG:-/etc/portal-bitrate/auto-config.json}
+IFACE=${IFACE:-rax0}
+THRESH=${THRESH:-100}        # Mbit/s below which the downlink counts as bad
+BAD_CHECKS=${BAD_CHECKS:-6}  # consecutive 10 s checks before acting (60 s)
+COOLDOWN=${COOLDOWN:-300}    # minimum seconds between two recoveries
+LOG=${LOG:-/var/lib/portal-bitrate/wifi-watchdog.log}
+
+MAC=$(sed -n 's/.*"portal_mac"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG" 2>/dev/null | tr 'a-f' 'A-F')
+[ -n "$MAC" ] || { logger -t portal-wifi-watchdog "no portal_mac in $CFG, exiting"; exit 0; }
+
+mkdir -p "$(dirname "$LOG")"
+bad=0
+last=0
+
+logger -t portal-wifi-watchdog "started (iface=$IFACE thresh=${THRESH}Mbit bad=${BAD_CHECKS}x10s cooldown=${COOLDOWN}s)"
+
+while :; do
+	now=$(date +%s)
+	rate=$(iwinfo "$IFACE" assoclist 2>/dev/null | grep -A2 -i "$MAC" | grep -m1 'TX:' \
+		| sed -E 's/.*TX:[[:space:]]*([0-9.]+)[[:space:]]*MBit.*/\1/')
+	if [ -z "$rate" ]; then
+		bad=0
+		sleep 10
+		continue
+	fi
+	r=${rate%%.*}
+	[ -z "$r" ] && r=0
+	if [ "$r" -lt "$THRESH" ]; then
+		bad=$((bad + 1))
+	else
+		bad=0
+	fi
+	if [ "$bad" -ge "$BAD_CHECKS" ] && [ $((now - last)) -ge "$COOLDOWN" ]; then
+		msg="portal downlink stuck at ${rate} Mbit/s for ${bad}x10s; reloading ${IFACE}"
+		logger -t portal-wifi-watchdog "$msg"
+		echo "$(date '+%F %T') $msg" >> "$LOG"
+		wifi reload 2>/dev/null || /etc/init.d/network reload 2>/dev/null
+		sleep 40
+		bad=0
+		last=$(date +%s)
+		echo "$(date '+%F %T') recovery finished" >> "$LOG"
+	fi
+	sleep 10
+done

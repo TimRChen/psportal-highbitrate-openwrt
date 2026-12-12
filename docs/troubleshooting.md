@@ -51,6 +51,33 @@ portal-bitrate repair      # corrective ARP + guard table removal
 ARP entries also expire by themselves (tens of seconds). A leftover guard table
 only blocks the `Portal → PS5` direction and never affects `PS5 → Portal` video.
 
+## Downlink wedged at MCS0 while the uplink is fine (client firmware)
+
+Symptom: the stream drops to 720p/360p, the client's uplink rate stays at MCS9
+(hundreds of Mbit/s) but its **downlink** shows `TX: 15.0 MBit/s, VHT-MCS 0,
+40MHz`, and `iwpriv <iface> stat` counts hundreds of `Tx fail` per second. The
+Portal also shows its globe/network warning because its connectivity check
+fails on the lossy link.
+
+Observed on a PlayStation Portal after a system update; reproducible with the
+relay disabled, so it is not the relay. Restarting the console, disconnecting and
+reconnecting the client, and even a `wifi reload` did not clear it — the radio
+had to be re-initialised by taking the interface down/up (or by switching HT mode
+away and back).
+
+Mitigation shipped in this repo: [`openwrt/portal-wifi-watchdog`](../openwrt/portal-wifi-watchdog)
+polls the Portal's downlink rate and re-initialises the 5 GHz radio when it stays
+below 100 Mbit/s for 60 s (5 min cooldown, logged):
+
+```sh
+/etc/init.d/portal-wifi-watchdog enable
+/etc/init.d/portal-wifi-watchdog start
+logger -t portal-wifi-watchdog "manual check"   # events also go to syslog
+cat /var/lib/portal-bitrate/wifi-watchdog.log   # recovery history
+```
+
+A recovery costs ~20 s of reconnection.
+
 ## The device cannot see the Wi-Fi network at all (5 GHz channel support)
 
 Some PlayStation hardware only scans **UNII-1/2A (channels 36–64)**. If the router

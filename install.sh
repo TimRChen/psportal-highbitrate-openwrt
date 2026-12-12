@@ -24,7 +24,10 @@ cp -f "$BASE"/LICENSE /usr/lib/portal-bitrate/LICENSE
 cp -f "$BASE"/NOTICE.md /usr/lib/portal-bitrate/NOTICE.md 2>/dev/null || true
 cp -f "$BASE"/openwrt/portal-bitrate.init /etc/init.d/portal-bitrate
 cp -f "$BASE"/openwrt/portal-bitrate /usr/bin/portal-bitrate
+cp -f "$BASE"/openwrt/portal-wifi-watchdog /usr/bin/portal-wifi-watchdog
+cp -f "$BASE"/openwrt/portal-wifi-watchdog.init /etc/init.d/portal-wifi-watchdog
 chmod 0755 /etc/init.d/portal-bitrate /usr/bin/portal-bitrate
+chmod 0755 /etc/init.d/portal-wifi-watchdog /usr/bin/portal-wifi-watchdog
 chmod 0700 /var/lib/portal-bitrate
 
 echo "==> precompile bytecode (guardian cold start is slow on small routers)"
@@ -37,4 +40,7 @@ Next steps:
   portal-bitrate baseline --seconds 240     # disconnect Portal, reconnect inside the window
   portal-bitrate session 300                # active trial
   /etc/init.d/portal-bitrate enable && /etc/init.d/portal-bitrate start
+
+Optional 5 GHz downlink watchdog (recovers a client stuck at MCS0):
+  /etc/init.d/portal-wifi-watchdog enable && /etc/init.d/portal-wifi-watchdog start
 EOT
