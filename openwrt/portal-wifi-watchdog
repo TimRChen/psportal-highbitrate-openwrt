@@ -17,6 +17,7 @@ THRESH=${THRESH:-100}            # Mbit/s below which the downlink counts as bad
 STEP=${STEP:-5}                  # seconds between samples
 BAD_CHECKS=${BAD_CHECKS:-6}      # consecutive bad samples before acting (30 s)
 ACTIVE_BYTES=${ACTIVE_BYTES:-150000}  # bytes from AP in one window => streaming
+MIN_RSSI=${MIN_RSSI:-62}         # only treat as stuck when signal is at least this good (magnitude, dBm)
 COOLDOWN=${COOLDOWN:-180}        # minimum seconds between recoveries
 LOG=${LOG:-/var/lib/portal-bitrate/wifi-watchdog.log}
 
@@ -34,6 +35,12 @@ escalate=0
 rate_now() {
 	iwinfo "$IFACE" assoclist 2>/dev/null | grep -A2 -i "$MAC" | grep -m1 'TX:' \
 		| sed -E 's/.*TX:[[:space:]]*([0-9.]+)[[:space:]]*MBit.*/\1/'
+}
+
+rssi_now() {
+	iwinfo "$IFACE" assoclist 2>/dev/null | grep -i "$MAC" \
+		| awk '{for(i=1;i<=NF;i++) if($i=="dBm"){print $(i-1); exit}}' \
+		| sed 's/[^0-9]//g'
 }
 
 recover_channel() {
@@ -62,7 +69,7 @@ recover_htmode() {
 	sleep 25
 }
 
-logger -t portal-wifi-watchdog "started v2 (iface=$IFACE wdev=$WDEV thresh=${THRESH}Mbit step=${STEP}s bad=${BAD_CHECKS} cooldown=${COOLDOWN}s)"
+logger -t portal-wifi-watchdog "started v3 (iface=$IFACE wdev=$WDEV thresh=${THRESH}Mbit step=${STEP}s bad=${BAD_CHECKS} min_rssi=-${MIN_RSSI}dBm cooldown=${COOLDOWN}s)"
 
 while :; do
 	now=$(date +%s)
@@ -71,20 +78,24 @@ while :; do
 	b2=$(cat /sys/class/net/"$IFACE"/statistics/tx_bytes 2>/dev/null || echo 0)
 	bytes=$((b2 - b1))
 	rate=$(rate_now)
-	if [ -z "$rate" ]; then
+	rssi=$(rssi_now)
+	if [ -z "$rate" ] || [ -z "$rssi" ]; then
 		bad=0
 		continue
 	fi
 	r=${rate%%.*}
 	[ -z "$r" ] && r=0
-	if [ "$r" -lt "$THRESH" ] && [ "$bytes" -ge "$ACTIVE_BYTES" ]; then
+	# A low rate is a fault only when the signal is good enough to support a high
+	# rate. In weak-signal spots (e.g. another room) MCS0 is the correct answer,
+	# not a stuck rate-control state.
+	if [ "$r" -lt "$THRESH" ] && [ "$bytes" -ge "$ACTIVE_BYTES" ] && [ "$rssi" -le "$MIN_RSSI" ]; then
 		bad=$((bad + 1))
 	else
 		bad=0
 		escalate=0
 	fi
 	if [ "$bad" -ge "$BAD_CHECKS" ] && [ $((now - last)) -ge "$COOLDOWN" ]; then
-		msg="downlink stuck at ${rate} Mbit/s while streaming (${bytes} bytes/${STEP}s, ${bad} samples); recovering"
+		msg="downlink stuck at ${rate} Mbit/s (rssi -${rssi} dBm) while streaming (${bytes} bytes/${STEP}s, ${bad} samples); recovering"
 		logger -t portal-wifi-watchdog "$msg"
 		echo "$(date '+%F %T') $msg" >> "$LOG"
 		if [ "$escalate" -ge 1 ]; then
