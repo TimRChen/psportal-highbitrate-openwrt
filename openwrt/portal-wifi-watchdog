@@ -1,56 +1,104 @@
 #!/bin/sh
-# Portal downlink watchdog for the OpenWrt port.
+# Portal downlink watchdog for the OpenWrt port (v2).
 #
 # Some client firmware (observed on PS Portal after a system update) leaves the
 # AP rate-control wedged at MCS0 for one station: the uplink keeps working at
 # MCS9 while the downlink collapses to ~15 Mbit/s and the stream falls to 720p
-# or 360p. Re-initialising the 5 GHz radio clears it.
+# or 360p. Neither `wifi reload` nor `wifi down/up` (no-op on mtwifi) clears it;
+# re-initialising the radio by changing the channel (or HT mode) and changing it
+# back does.
 #
-# This watchdog polls the station's downlink rate and reloads the radio when it
-# stays below a threshold for a while. Rate-limited, logged, and safe to run
-# permanently.
+# Detection only counts a station as stuck while video is actually flowing, so an
+# idle Portal (last TX rate is a low management rate) is never mistaken for one.
 
 CFG=${CFG:-/etc/portal-bitrate/auto-config.json}
 IFACE=${IFACE:-rax0}
-THRESH=${THRESH:-100}        # Mbit/s below which the downlink counts as bad
-BAD_CHECKS=${BAD_CHECKS:-6}  # consecutive 10 s checks before acting (60 s)
-COOLDOWN=${COOLDOWN:-300}    # minimum seconds between two recoveries
+THRESH=${THRESH:-100}            # Mbit/s below which the downlink counts as bad
+STEP=${STEP:-5}                  # seconds between samples
+BAD_CHECKS=${BAD_CHECKS:-6}      # consecutive bad samples before acting (30 s)
+ACTIVE_BYTES=${ACTIVE_BYTES:-150000}  # bytes from AP in one window => streaming
+COOLDOWN=${COOLDOWN:-180}        # minimum seconds between recoveries
 LOG=${LOG:-/var/lib/portal-bitrate/wifi-watchdog.log}
 
 MAC=$(sed -n 's/.*"portal_mac"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG" 2>/dev/null | tr 'a-f' 'A-F')
 [ -n "$MAC" ] || { logger -t portal-wifi-watchdog "no portal_mac in $CFG, exiting"; exit 0; }
 
+WDEV=$(uci -q show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.]*\)\.band='5g'.*/\1/p" | head -1)
+[ -n "$WDEV" ] || WDEV=MT7981_1_2
+
 mkdir -p "$(dirname "$LOG")"
 bad=0
 last=0
+escalate=0
 
-logger -t portal-wifi-watchdog "started (iface=$IFACE thresh=${THRESH}Mbit bad=${BAD_CHECKS}x10s cooldown=${COOLDOWN}s)"
+rate_now() {
+	iwinfo "$IFACE" assoclist 2>/dev/null | grep -A2 -i "$MAC" | grep -m1 'TX:' \
+		| sed -E 's/.*TX:[[:space:]]*([0-9.]+)[[:space:]]*MBit.*/\1/'
+}
+
+recover_channel() {
+	cur=$(uci -q get wireless."$WDEV".channel)
+	case "$cur" in
+		149|153|157|161) alt=157; [ "$cur" = 157 ] && alt=149 ;;
+		*) alt=40; [ "$cur" = "40" ] && alt=36 ;;
+	esac
+	logger -t portal-wifi-watchdog "channel toggle ${cur}->${alt}->${cur} on ${WDEV}"
+	uci set wireless."$WDEV".channel="$alt"; uci commit wireless; wifi reload
+	sleep 12
+	uci set wireless."$WDEV".channel="$cur"; uci commit wireless; wifi reload
+	sleep 25
+}
+
+recover_htmode() {
+	cur=$(uci -q get wireless."$WDEV".htmode)
+	case "$cur" in
+		VHT80|VHT160) alt=VHT80; [ "$cur" = VHT80 ] && alt=HT20 ;;
+		*) alt=VHT80 ;;
+	esac
+	logger -t portal-wifi-watchdog "htmode toggle ${cur}->${alt}->${cur} on ${WDEV}"
+	uci set wireless."$WDEV".htmode="$alt"; uci commit wireless; wifi reload
+	sleep 12
+	uci set wireless."$WDEV".htmode="$cur"; uci commit wireless; wifi reload
+	sleep 25
+}
+
+logger -t portal-wifi-watchdog "started v2 (iface=$IFACE wdev=$WDEV thresh=${THRESH}Mbit step=${STEP}s bad=${BAD_CHECKS} cooldown=${COOLDOWN}s)"
 
 while :; do
 	now=$(date +%s)
-	rate=$(iwinfo "$IFACE" assoclist 2>/dev/null | grep -A2 -i "$MAC" | grep -m1 'TX:' \
-		| sed -E 's/.*TX:[[:space:]]*([0-9.]+)[[:space:]]*MBit.*/\1/')
+	b1=$(cat /sys/class/net/"$IFACE"/statistics/tx_bytes 2>/dev/null || echo 0)
+	sleep "$STEP"
+	b2=$(cat /sys/class/net/"$IFACE"/statistics/tx_bytes 2>/dev/null || echo 0)
+	bytes=$((b2 - b1))
+	rate=$(rate_now)
 	if [ -z "$rate" ]; then
 		bad=0
-		sleep 10
 		continue
 	fi
 	r=${rate%%.*}
 	[ -z "$r" ] && r=0
-	if [ "$r" -lt "$THRESH" ]; then
+	if [ "$r" -lt "$THRESH" ] && [ "$bytes" -ge "$ACTIVE_BYTES" ]; then
 		bad=$((bad + 1))
 	else
 		bad=0
+		escalate=0
 	fi
 	if [ "$bad" -ge "$BAD_CHECKS" ] && [ $((now - last)) -ge "$COOLDOWN" ]; then
-		msg="portal downlink stuck at ${rate} Mbit/s for ${bad}x10s; reloading ${IFACE}"
+		msg="downlink stuck at ${rate} Mbit/s while streaming (${bytes} bytes/${STEP}s, ${bad} samples); recovering"
 		logger -t portal-wifi-watchdog "$msg"
 		echo "$(date '+%F %T') $msg" >> "$LOG"
-		wifi reload 2>/dev/null || /etc/init.d/network reload 2>/dev/null
-		sleep 40
-		bad=0
+		if [ "$escalate" -ge 1 ]; then
+			recover_htmode
+		else
+			recover_channel
+		fi
+		escalate=$((escalate + 1))
 		last=$(date +%s)
-		echo "$(date '+%F %T') recovery finished" >> "$LOG"
+		after=$(rate_now)
+		echo "$(date '+%F %T') recovery finished; downlink now ${after:-n/a} Mbit/s" >> "$LOG"
+		# only escalate on the next trigger if this recovery did not help
+		ar=${after%%.*}; [ -z "$ar" ] && ar=0
+		[ "$ar" -ge "$THRESH" ] && escalate=0
+		bad=0
 	fi
-	sleep 10
 done

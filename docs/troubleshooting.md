@@ -61,22 +61,26 @@ fails on the lossy link.
 
 Observed on a PlayStation Portal after a system update; reproducible with the
 relay disabled, so it is not the relay. Restarting the console, disconnecting and
-reconnecting the client, and even a `wifi reload` did not clear it — the radio
-had to be re-initialised by taking the interface down/up (or by switching HT mode
-away and back).
+reconnecting the client, and `wifi reload` did not clear it — on the MTK driver
+even `wifi down/up` is a no-op. Only **changing the channel (or HT mode) and
+changing it back** re-initialises the radio.
 
 Mitigation shipped in this repo: [`openwrt/portal-wifi-watchdog`](../openwrt/portal-wifi-watchdog)
-polls the Portal's downlink rate and re-initialises the 5 GHz radio when it stays
-below 100 Mbit/s for 60 s (5 min cooldown, logged):
+samples every 5 s. A sample counts as bad only when the station's downlink is
+below 100 Mbit/s **and** the AP is actually sending data (≥150 KB per 5 s), so an
+idle Portal is never mistaken for a stuck one. Six consecutive bad samples
+trigger a channel toggle (`36↔40` or `149↔157`, then back); if that does not
+help, the next trigger falls back to an HT-mode toggle. Cooldown 5 min, every
+recovery is logged:
 
 ```sh
 /etc/init.d/portal-wifi-watchdog enable
 /etc/init.d/portal-wifi-watchdog start
-logger -t portal-wifi-watchdog "manual check"   # events also go to syslog
 cat /var/lib/portal-bitrate/wifi-watchdog.log   # recovery history
+logread | grep portal-wifi-watchdog             # syslog
 ```
 
-A recovery costs ~20 s of reconnection.
+Each recovery costs ~30–40 s of reconnection.
 
 ## The device cannot see the Wi-Fi network at all (5 GHz channel support)
 
